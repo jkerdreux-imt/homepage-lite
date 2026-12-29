@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"sync"
 	"time"
@@ -80,9 +81,9 @@ type ServiceGroup struct {
 
 type Service struct {
 	Name        string `yaml:"name"`
-	URL         string `yaml:"url"`         // URL for browser visits (external)
-	PingURL     string `yaml:"pingUrl"`     // URL for health checks (overrides url if set, optional)
-	Ping        *bool  `yaml:"ping"`         // Enable/disable health checks (default: true, set to false to disable)
+	URL         string `yaml:"url"`     // URL for browser visits (external)
+	PingURL     string `yaml:"pingUrl"` // URL for health checks (overrides url if set, optional)
+	Ping        *bool  `yaml:"ping"`    // Enable/disable health checks (default: true, set to false to disable)
 	Description string `yaml:"description"`
 	Icon        string `yaml:"icon"`
 	Status      string `yaml:"-"`
@@ -148,6 +149,25 @@ func loadTemplates() error {
 	return nil
 }
 
+// envVarPattern matches ${VAR} or ${VAR:-default} placeholders in config content
+var envVarPattern = regexp.MustCompile(`\$\{([A-Za-z_][A-Za-z0-9_]*)(?::-([^}]*))?\}`)
+
+// expandEnvVars substitutes ${VAR} and ${VAR:-default} placeholders with
+// environment variable values before YAML parsing.
+func expandEnvVars(data []byte) []byte {
+	return envVarPattern.ReplaceAllFunc(data, func(match []byte) []byte {
+		groups := envVarPattern.FindSubmatch(match)
+		name := string(groups[1])
+		if value, ok := os.LookupEnv(name); ok && value != "" {
+			return []byte(value)
+		}
+		if groups[2] != nil {
+			return groups[2]
+		}
+		return nil
+	})
+}
+
 func loadConfig() error {
 	configMutex.Lock()
 	defer configMutex.Unlock()
@@ -156,6 +176,8 @@ func loadConfig() error {
 	if err != nil {
 		return fmt.Errorf("error reading config file: %v", err)
 	}
+
+	data = expandEnvVars(data)
 
 	err = yaml.Unmarshal(data, &config)
 	if err != nil {
@@ -358,7 +380,7 @@ func updateAllServiceStatus() {
 			go func(serviceURL, pingURL string, pingEnabled bool) {
 				defer wg.Done()
 				var status string
-				
+
 				// If ping is disabled, set status to "unknown" without checking
 				if !pingEnabled {
 					status = "unknown"
