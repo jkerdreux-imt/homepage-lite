@@ -8,6 +8,7 @@ import (
 	"flag"
 	"fmt"
 	"html/template"
+	"net"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -152,14 +153,56 @@ func loadTemplates() error {
 // envVarPattern matches ${VAR} or ${VAR:-default} placeholders in config content
 var envVarPattern = regexp.MustCompile(`\$\{([A-Za-z_][A-Za-z0-9_]*)(?::-([^}]*))?\}`)
 
+// builtInVars provides dynamic values resolvable in config placeholders
+var builtInVars = map[string]func() string{
+	"LOCAL_IP": getLocalIP,
+}
+
+// getLocalIP returns the preferred outbound IPv4 address (detected once).
+func getLocalIP() string {
+	localIPOnce.Do(func() {
+		// UDP dial does not send packets, only picks the default route
+		if conn, err := net.Dial("udp", "8.8.8.8:80"); err == nil {
+			defer conn.Close()
+			if addr, ok := conn.LocalAddr().(*net.UDPAddr); ok {
+				localIPValue = addr.IP.String()
+				return
+			}
+		}
+		// Fallback: first non-loopback IPv4 address of any interface
+		addrs, err := net.InterfaceAddrs()
+		if err != nil {
+			return
+		}
+		for _, addr := range addrs {
+			if ipnet, ok := addr.(*net.IPNet); ok && !ipnet.IP.IsLoopback() && ipnet.IP.To4() != nil {
+				localIPValue = ipnet.IP.String()
+				return
+			}
+		}
+	})
+	return localIPValue
+}
+
+var (
+	localIPOnce  sync.Once
+	localIPValue string
+)
+
 // expandEnvVars substitutes ${VAR} and ${VAR:-default} placeholders with
-// environment variable values before YAML parsing.
+// environment variable values (built-in variables like ${LOCAL_IP} as
+// fallback) before YAML parsing.
 func expandEnvVars(data []byte) []byte {
 	return envVarPattern.ReplaceAllFunc(data, func(match []byte) []byte {
 		groups := envVarPattern.FindSubmatch(match)
 		name := string(groups[1])
 		if value, ok := os.LookupEnv(name); ok && value != "" {
 			return []byte(value)
+		}
+		if fn, ok := builtInVars[name]; ok {
+			if value := fn(); value != "" {
+				return []byte(value)
+			}
 		}
 		if groups[2] != nil {
 			return groups[2]
