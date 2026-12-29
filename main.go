@@ -8,9 +8,12 @@ import (
 	"flag"
 	"fmt"
 	"html/template"
+	"net"
 	"net/http"
 	"os"
 	"path/filepath"
+	"regexp"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -80,9 +83,9 @@ type ServiceGroup struct {
 
 type Service struct {
 	Name        string `yaml:"name"`
-	URL         string `yaml:"url"`         // URL for browser visits (external)
-	PingURL     string `yaml:"pingUrl"`     // URL for health checks (overrides url if set, optional)
-	Ping        *bool  `yaml:"ping"`         // Enable/disable health checks (default: true, set to false to disable)
+	URL         string `yaml:"url"`     // URL for browser visits (external)
+	PingURL     string `yaml:"pingUrl"` // URL for health checks (overrides url if set, optional)
+	Ping        *bool  `yaml:"ping"`    // Enable/disable health checks (default: true, set to false to disable)
 	Description string `yaml:"description"`
 	Icon        string `yaml:"icon"`
 	Status      string `yaml:"-"`
@@ -148,6 +151,88 @@ func loadTemplates() error {
 	return nil
 }
 
+// envVarPattern matches ${VAR} or ${VAR:-default} placeholders in config content
+var envVarPattern = regexp.MustCompile(`\$\{([A-Za-z_][A-Za-z0-9_]*)(?::-([^}]*))?\}`)
+
+// builtInVars provides dynamic values resolvable in config placeholders
+var builtInVars = map[string]func() string{
+	"LOCAL_IP": getLocalIP,
+}
+
+// getLocalIP returns the preferred outbound IPv4 address (detected once).
+func getLocalIP() string {
+	localIPOnce.Do(func() {
+		// UDP dial does not send packets, only picks the default route
+		if conn, err := net.Dial("udp", "8.8.8.8:80"); err == nil {
+			defer conn.Close()
+			if addr, ok := conn.LocalAddr().(*net.UDPAddr); ok {
+				localIPValue = addr.IP.String()
+				return
+			}
+		}
+		// Fallback: first non-loopback IPv4 address of any interface
+		addrs, err := net.InterfaceAddrs()
+		if err != nil {
+			return
+		}
+		for _, addr := range addrs {
+			if ipnet, ok := addr.(*net.IPNet); ok && !ipnet.IP.IsLoopback() && ipnet.IP.To4() != nil {
+				localIPValue = ipnet.IP.String()
+				return
+			}
+		}
+	})
+	return localIPValue
+}
+
+var (
+	localIPOnce  sync.Once
+	localIPValue string
+)
+
+// cliVars holds variables passed via repeatable -var key=value flags.
+// They take precedence over environment variables and built-in variables.
+var cliVars = make(map[string]string)
+
+// varFlag implements flag.Value for repeatable -var key=value arguments
+type varFlag struct{}
+
+func (varFlag) String() string { return "" }
+
+func (varFlag) Set(s string) error {
+	key, value, ok := strings.Cut(s, "=")
+	if !ok || key == "" {
+		return fmt.Errorf("expected key=value format, got %q", s)
+	}
+	cliVars[key] = value
+	return nil
+}
+
+// expandEnvVars substitutes ${VAR} and ${VAR:-default} placeholders with
+// -var flag values, environment variables, or built-in variables like
+// ${LOCAL_IP}, before YAML parsing.
+func expandEnvVars(data []byte) []byte {
+	return envVarPattern.ReplaceAllFunc(data, func(match []byte) []byte {
+		groups := envVarPattern.FindSubmatch(match)
+		name := string(groups[1])
+		if value, ok := cliVars[name]; ok && value != "" {
+			return []byte(value)
+		}
+		if value, ok := os.LookupEnv(name); ok && value != "" {
+			return []byte(value)
+		}
+		if fn, ok := builtInVars[name]; ok {
+			if value := fn(); value != "" {
+				return []byte(value)
+			}
+		}
+		if groups[2] != nil {
+			return groups[2]
+		}
+		return nil
+	})
+}
+
 func loadConfig() error {
 	configMutex.Lock()
 	defer configMutex.Unlock()
@@ -156,6 +241,8 @@ func loadConfig() error {
 	if err != nil {
 		return fmt.Errorf("error reading config file: %v", err)
 	}
+
+	data = expandEnvVars(data)
 
 	err = yaml.Unmarshal(data, &config)
 	if err != nil {
@@ -358,7 +445,7 @@ func updateAllServiceStatus() {
 			go func(serviceURL, pingURL string, pingEnabled bool) {
 				defer wg.Done()
 				var status string
-				
+
 				// If ping is disabled, set status to "unknown" without checking
 				if !pingEnabled {
 					status = "unknown"
@@ -520,6 +607,7 @@ func handleIndex(w http.ResponseWriter, r *http.Request) {
 func main() {
 	// Parse command line flags
 	flag.StringVar(&configPath, "config", "config.yaml", "Path to configuration file")
+	flag.Var(varFlag{}, "var", "Define a variable usable as ${VAR} in config (repeatable): -var key=value")
 	flag.Parse()
 
 	// Print version information
@@ -528,6 +616,18 @@ func main() {
 	fmt.Printf("  Git Commit: %s\n", GitCommit)
 	fmt.Printf("  Go Version: %s\n", GoVersion)
 	fmt.Printf("  Config: %s\n", configPath)
+	if len(cliVars) > 0 {
+		keys := make([]string, 0, len(cliVars))
+		for k := range cliVars {
+			keys = append(keys, k)
+		}
+		sort.Strings(keys)
+		pairs := make([]string, 0, len(keys))
+		for _, k := range keys {
+			pairs = append(pairs, k+"="+cliVars[k])
+		}
+		fmt.Printf("  Vars: %s\n", strings.Join(pairs, ", "))
+	}
 	fmt.Println()
 
 	if err := loadConfig(); err != nil {

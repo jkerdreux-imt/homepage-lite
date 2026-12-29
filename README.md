@@ -1,5 +1,7 @@
 # Homepage-lite
 
+English | [简体中文](README.zh-CN.md)
+
 A lightweight, Go-powered homepage dashboard for managing and monitoring your homelab services and bookmarks. Built with modern web technologies and real-time updates.
 
 [![Homepage-lite Screenshot](Screenshots/2025-11-07-113340_hyprshot.png)](GALLERY.md)
